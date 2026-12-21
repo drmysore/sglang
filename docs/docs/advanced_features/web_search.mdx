@@ -122,10 +122,12 @@ for block in message.content:
 
 | Environment variable | Default | Description |
 | --- | --- | --- |
-| `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal` or `exa`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
+| `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal`, `exa`, or `keenable`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
 | `EPOCHAL_API_KEY` | unset | Epochal API key ([console.epochal.com/keys](https://console.epochal.com/keys)). Selects Epochal when no provider is named; optional once it is. |
 | `EXA_API_KEY` | unset | Exa API key. Selects Exa when no provider is named; required for `SGLANG_WEB_SEARCH_PROVIDER=exa`. |
-| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Results per query. Epochal accepts 1–20 and Exa accepts 1–100. |
+| `KEENABLE_API_KEY` | unset | Keenable API key. Selects Keenable when no provider is named; optional when `SGLANG_WEB_SEARCH_PROVIDER=keenable` (keyless calls use `/v1/search/public` and `/v1/fetch/public` and are rate-limited per IP). |
+| `SGLANG_KEENABLE_TITLE` | `SGLang` | Value sent in the `X-Keenable-Title` header for keyless Keenable requests. |
+| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Results per query. Epochal accepts 1–20, Keenable accepts 1–50, and Exa accepts 1–100. |
 | `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Web calls per request, excluding the Harmony browser. |
 
 ## Limitations

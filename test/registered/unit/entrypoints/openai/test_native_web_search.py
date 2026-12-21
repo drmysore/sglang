@@ -29,6 +29,10 @@ from sglang.srt.entrypoints.search.exa_client import (
     EXA_INTEGRATION_NAME,
     ExaClient,
 )
+from sglang.srt.entrypoints.search.keenable_client import (
+    KeenableClient,
+    KeenableSearchConfig,
+)
 from sglang.srt.entrypoints.tool import HarmonyBrowserTool
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -45,12 +49,22 @@ BOOM_URLS = (
 )
 
 
-def _search_env(*, provider=None, epochal_key=None, exa_key=None) -> ExitStack:
+def _search_env(
+    *,
+    provider=None,
+    epochal_key=None,
+    exa_key=None,
+    keenable_key=None,
+    keenable_title=None,
+) -> ExitStack:
     """Pin every web search knob, so a developer's own env cannot leak in."""
     stack = ExitStack()
     stack.enter_context(envs.SGLANG_WEB_SEARCH_PROVIDER.override(provider))
     stack.enter_context(envs.EPOCHAL_API_KEY.override(epochal_key))
     stack.enter_context(envs.EXA_API_KEY.override(exa_key))
+    stack.enter_context(envs.KEENABLE_API_KEY.override(keenable_key))
+    if keenable_title is not None:
+        stack.enter_context(envs.SGLANG_KEENABLE_TITLE.override(keenable_title))
     return stack
 
 
@@ -75,8 +89,11 @@ class TestProviderSelection(unittest.TestCase):
             ({"provider": "DISABLED", "exa_key": "k"}, None),
             ({"exa_key": "k"}, ExaClient),
             ({"epochal_key": "k"}, EpochalClient),
+            ({"keenable_key": "k"}, KeenableClient),
             ({"exa_key": "k", "epochal_key": "k"}, ExaClient),
+            ({"epochal_key": "k", "keenable_key": "k"}, EpochalClient),
             ({"provider": "epochal", "exa_key": "k"}, EpochalClient),
+            ({"provider": "keenable", "exa_key": "k"}, KeenableClient),
         ):
             with self.subTest(**env), _search_env(**env):
                 self.assertIs(native_web_search_enabled(), expected is not None)
@@ -104,6 +121,17 @@ class TestProviderSelection(unittest.TestCase):
                 self.assertEqual(envs.SGLANG_EXA_NUM_RESULTS.get(), 15)
         with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(99):
             self.assertEqual(EpochalSearchConfig.from_env().num_results, 10)
+
+    def test_keenable_runs_keyless_with_shared_result_count_and_title(self):
+        with _search_env(provider="keenable", keenable_title="My SGLang"):
+            with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(25):
+                backend = create_web_search_backend()
+                self.assertIsInstance(backend, KeenableClient)
+                self.assertTrue(backend.is_keyless)
+                self.assertEqual(backend.config.num_results, 25)
+                self.assertEqual(backend.config.app_title, "My SGLang")
+        with envs.SGLANG_WEB_SEARCH_NUM_RESULTS.override(99):
+            self.assertEqual(KeenableSearchConfig.from_env().num_results, 10)
 
 
 class TestSearchPayloads(unittest.TestCase):
@@ -381,6 +409,244 @@ class TestNativeToolServer(unittest.IsolatedAsyncioTestCase):
             server = NativeToolServer()
             self.assertFalse(server.has_tool("browser"))
             await server.aclose()
+
+
+class TestKeenableOverHttp(unittest.IsolatedAsyncioTestCase):
+    async def _browse(self, browser, context, recipient: str, args: dict) -> str:
+        context.messages = [
+            Message.from_role_and_content(
+                Role.ASSISTANT, meteorjson.dumps(args).decode()
+            ).with_recipient(recipient)
+        ]
+        (reply,) = await browser.get_result(context)
+        return reply.content[0].text
+
+    async def test_keyless_public_endpoints_drive_browser_actions_and_keep_errors_out_of_text(
+        self,
+    ):
+        """Keyless Keenable uses /v1/*/public with X-Keenable-Title (never
+        X-API-Key), serves search/open/find, and never caches a page error as
+        searchable text."""
+        seen_headers: list[dict[str, str]] = []
+        seen_paths: list[str] = []
+
+        async def handle_public_search(request: web.Request):
+            seen_paths.append(request.path)
+            seen_headers.append(dict(request.headers))
+            body = await request.json()
+            self.assertEqual(body["query"], "sglang")
+            self.assertEqual(body["max_results"], 10)
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "title": "Keenable Result",
+                            "url": TARGET_URL,
+                            "snippet": "clean markdown fetch",
+                            "published_at": "2026-12-01",
+                        }
+                    ]
+                }
+            )
+
+        async def handle_public_fetch(request: web.Request):
+            seen_paths.append(request.path)
+            seen_headers.append(dict(request.headers))
+            urls = (await request.json())["urls"]
+            items = []
+            for url in urls:
+                if url == MISSING_URL:
+                    items.append(
+                        {
+                            "url": url,
+                            "error": {
+                                "code": "public_domain_requires_api_key",
+                                "message": "Requires API key",
+                            },
+                        }
+                    )
+                else:
+                    items.append(
+                        {
+                            "url": url,
+                            "title": "Keenable Result",
+                            "content": "Line one\nKeenable markdown content\nLine three",
+                            "truncated": False,
+                            "total_chars": 43,
+                        }
+                    )
+            return web.json_response({"results": items})
+
+        runner, base_url = await _start_mock_server(
+            {
+                "/v1/search/public": handle_public_search,
+                "/v1/fetch/public": handle_public_fetch,
+            }
+        )
+        client = KeenableClient(
+            config=KeenableSearchConfig(app_title="SGLangTest"),
+            base_url=base_url,
+        )
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(client.close)
+
+        browser = HarmonyBrowserTool(client=client)
+        context = SimpleNamespace(messages=[], tool_state={})
+
+        found = await self._browse(
+            browser, context, "browser.search", {"query": "sglang"}
+        )
+        self.assertIn("Keenable Result", found)
+        self.assertIn(TARGET_URL, found)
+
+        opened = await self._browse(browser, context, "browser.open", {"cursor": 1})
+        self.assertIn("Opened page: Keenable Result", opened)
+        self.assertIn("Keenable markdown content", opened)
+
+        matched = await self._browse(
+            browser, context, "browser.find", {"cursor": 1, "pattern": "markdown"}
+        )
+        self.assertIn("Keenable markdown content", matched)
+
+        missing = await self._browse(
+            browser,
+            context,
+            "browser.find",
+            {"url": MISSING_URL, "pattern": "Requires"},
+        )
+        self.assertIn("public_domain_requires_api_key", missing)
+        self.assertNotIn("Matches for", missing)
+
+        self.assertEqual(
+            seen_paths, ["/v1/search/public", "/v1/fetch/public", "/v1/fetch/public"]
+        )
+        for hdrs in seen_headers:
+            self.assertEqual(hdrs.get("X-Keenable-Title"), "SGLangTest")
+            self.assertNotIn("X-API-Key", hdrs)
+
+    async def test_keyed_endpoints_domain_filters_and_public_fetch_chunking(self):
+        """Keyed Keenable uses /v1/search + /v1/fetch with X-API-Key, enforces
+        multi-domain allowlists/exclusions client-side, and chunks keyless
+        fetches to 10 URLs per request."""
+        seen_search: list[tuple[str, dict, dict]] = []
+        fetch_chunks: list[list[str]] = []
+
+        async def handle_search(request: web.Request):
+            seen_search.append(
+                (request.path, dict(request.headers), await request.json())
+            )
+            return web.json_response(
+                {
+                    "results": [
+                        {
+                            "title": "Keep",
+                            "url": "https://docs.sglang.io/a",
+                            "snippet": "docs",
+                            "published_at": "2026-12-07",
+                        },
+                        {
+                            "title": "Excluded Subdomain",
+                            "url": "https://sub.docs.sglang.io/b",
+                            "snippet": "sub",
+                        },
+                        {
+                            "title": "Outside Allowlist",
+                            "url": "https://other.example/c",
+                            "snippet": "other",
+                        },
+                    ]
+                }
+            )
+
+        async def handle_public_fetch(request: web.Request):
+            urls = (await request.json())["urls"]
+            fetch_chunks.append(urls)
+            return web.json_response(
+                {
+                    "results": [
+                        {"url": u, "title": u, "content": f"body:{u}"} for u in urls
+                    ]
+                }
+            )
+
+        runner, base_url = await _start_mock_server(
+            {
+                "/v1/search": handle_search,
+                "/v1/fetch/public": handle_public_fetch,
+            }
+        )
+        keyed = KeenableClient("kn-secret", base_url=base_url)
+        keyless = KeenableClient(base_url=base_url)
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(keyed.close)
+        self.addAsyncCleanup(keyless.close)
+
+        data = await keyed.search(
+            "sglang",
+            num_results=5,
+            domains=["docs.sglang.io", "lmsys.org"],
+            exclude_domains=["sub.docs.sglang.io"],
+        )
+        self.assertEqual(
+            [r["url"] for r in data["results"]], ["https://docs.sglang.io/a"]
+        )
+        self.assertEqual(data["results"][0]["publishedDate"], "2026-12-07")
+        path, hdrs, body = seen_search[0]
+        self.assertEqual(path, "/v1/search")
+        self.assertEqual(hdrs.get("X-API-Key"), "kn-secret")
+        self.assertNotIn("X-Keenable-Title", hdrs)
+        self.assertEqual(body["max_results"], 5)
+        self.assertNotIn("site", body)
+        self.assertEqual(body["exclude_domains"], ["sub.docs.sglang.io"])
+
+        # Exhausted allowlist must not hit the network.
+        empty = await keyed.search("sglang", domains=["   "])
+        self.assertEqual(empty, {"results": []})
+        self.assertEqual(len(seen_search), 1)
+
+        # Single-domain allowlist sets `site` on the server request.
+        await keyed.search("sglang", domains=["docs.sglang.io"])
+        self.assertEqual(seen_search[1][2]["site"], "docs.sglang.io")
+
+        # Keyless fetch chunks 12 URLs into 10 + 2 and preserves order.
+        urls = [f"https://example.com/p/{i}" for i in range(12)]
+        pages = await keyless.contents(urls)
+        self.assertEqual([len(c) for c in fetch_chunks], [10, 2])
+        self.assertEqual([p["url"] for p in pages["results"]], urls)
+        self.assertEqual(pages["results"][-1]["text"], "body:https://example.com/p/11")
+
+    async def test_http_errors_carry_status_and_log_keyless_vs_keyed_warnings(self):
+        async def unauthorized(request: web.Request):
+            return web.json_response({"error": {"message": "invalid key"}}, status=401)
+
+        async def rate_limited(request: web.Request):
+            return web.Response(text="Too many keyless requests", status=429)
+
+        runner, base_url = await _start_mock_server(
+            {"/v1/search": unauthorized, "/v1/search/public": rate_limited}
+        )
+        keyed = KeenableClient("bad-key", base_url=base_url)
+        keyless = KeenableClient(base_url=base_url)
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(keyed.close)
+        self.addAsyncCleanup(keyless.close)
+
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.keenable_client", "WARNING"
+        ) as logs:
+            with self.assertRaises(SearchClientError) as refused:
+                await keyed.search("sglang")
+        self.assertEqual(refused.exception.status_code, 401)
+        self.assertIn("invalid key", str(refused.exception))
+        self.assertIn("rejected KEENABLE_API_KEY", "\n".join(logs.output))
+
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.keenable_client", "WARNING"
+        ) as logs:
+            with self.assertRaises(SearchClientError) as throttled:
+                await keyless.search("sglang")
+        self.assertEqual(throttled.exception.status_code, 429)
+        self.assertIn("keyless rate limit", "\n".join(logs.output))
 
 
 if __name__ == "__main__":
